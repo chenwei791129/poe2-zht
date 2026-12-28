@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+# Serialize release runs so rapid pushes to main cannot race on the same tag.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    permissions:
+      contents: read
+    uses: chenwei791129/.github/.github/workflows/go-test.yml@main
+    with:
+      runs-on: macos-latest # the code only compiles for macOS
+      vet: true
+
+  # Shared workflow: the pinned release-please SHA is maintained in
+  # chenwei791129/.github for every repository.
+  release-please:
+    needs: test
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    uses: chenwei791129/.github/.github/workflows/release-please.yml@main
+    with:
+      release-type: go
+
+  build-and-upload:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # A zip keeps the executable bit, which a bare binary loses when downloaded by a browser.
+      - name: Build and package
+        env:
+          GOOS: darwin
+          GOARCH: arm64
+          CGO_ENABLED: 0
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: |
+          go build -trimpath -ldflags="-s -w -X main.version=${TAG_NAME}" -o poe2-zht .
+          zip poe2-zht-darwin-arm64.zip poe2-zht LICENSE README.md
+
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
+        run: gh release upload "${TAG_NAME}" poe2-zht-darwin-arm64.zip --clobber
