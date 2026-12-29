@@ -3,9 +3,7 @@ package patcher
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -117,7 +115,7 @@ func collectTargets(index *bundleIndex) (targets, error) {
 }
 
 // newAssetReader returns a function reading the asset at an index cursor, caching recent bundles.
-func newAssetReader(bundlesDir string, index *bundleIndex) func(cursor int) ([]byte, error) {
+func newAssetReader(readBundle func(name string) ([]byte, error), index *bundleIndex) func(cursor int) ([]byte, error) {
 	cache := map[int][]byte{}
 	var order []int
 	return func(cursor int) ([]byte, error) {
@@ -125,7 +123,7 @@ func newAssetReader(bundlesDir string, index *bundleIndex) func(cursor int) ([]b
 		data, ok := cache[entry.bundle]
 		if !ok {
 			bundle := index.bundles[entry.bundle]
-			raw, err := os.ReadFile(filepath.Join(bundlesDir, bundle.name+".bundle.bin"))
+			raw, err := readBundle(bundle.name)
 			if err != nil {
 				return nil, err
 			}
@@ -148,7 +146,7 @@ func newAssetReader(bundlesDir string, index *bundleIndex) func(cursor int) ([]b
 
 // planPatch pairs up assets and applies the redirects to the in-memory index. Rewritten .csd files
 // are returned in the plan for the overlay bundle.
-func planPatch(bundlesDir string, index *bundleIndex) (*Plan, error) {
+func planPatch(readBundle func(name string) ([]byte, error), index *bundleIndex) (*Plan, error) {
 	found, err := collectTargets(index)
 	if err != nil {
 		return nil, err
@@ -161,7 +159,7 @@ func planPatch(bundlesDir string, index *bundleIndex) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	read := newAssetReader(bundlesDir, index)
+	read := newAssetReader(readBundle, index)
 	plan := &Plan{Descriptions: len(found.descriptions), Unmatched: found.unmatched, Skipped: []string{}}
 
 	for _, pair := range found.pairs {
