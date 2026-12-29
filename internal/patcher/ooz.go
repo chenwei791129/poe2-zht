@@ -90,12 +90,12 @@ func decompressOodle(block, out []byte) error {
 	if err != nil {
 		return err
 	}
-	defer free.Call(ctx, input)
+	defer free.Call(ctx, input) //nolint:errcheck // only fails if the module is already broken
 	output, err := alloc(len(out) + oozSafeSpace)
 	if err != nil {
 		return err
 	}
-	defer free.Call(ctx, output)
+	defer free.Call(ctx, output) //nolint:errcheck // only fails if the module is already broken
 
 	if !module.Memory().Write(uint32(input), block) {
 		return fmt.Errorf("Oodle input outside decoder memory")

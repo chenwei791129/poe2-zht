@@ -78,8 +78,9 @@ xattr -d com.apple.quarantine poe2-zht
 需要 Go 1.27.5 以上版本，測試只能在 macOS 執行。
 
 ```bash
-go vet ./... && go test ./...
-CGO_ENABLED=0 GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o poe2-zht .
+make test
+make lint
+make build
 ```
 
 合併到 `main` 後，release-please 會依 commit 訊息維護發佈 PR；合併該 PR 就會建立 tag 與 Release，並上傳執行檔。

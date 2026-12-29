@@ -53,12 +53,9 @@ jobs:
       # A zip keeps the executable bit, which a bare binary loses when downloaded by a browser.
       - name: Build and package
         env:
-          GOOS: darwin
-          GOARCH: arm64
-          CGO_ENABLED: 0
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
         run: |
-          go build -trimpath -ldflags="-s -w -X main.version=${TAG_NAME}" -o poe2-zht .
+          make build VERSION="${TAG_NAME}"
           zip poe2-zht-darwin-arm64.zip poe2-zht LICENSE README.md
 
       - name: Upload release asset
