@@ -133,6 +133,9 @@ func restoreLanguage(path string, snapshot languageSnapshot) (bool, error) {
 	}
 	ini := parseIni(string(raw))
 	found := ini.findLanguage()
+	if found.value != TargetLanguage {
+		return false, nil // the player has chosen another language since
+	}
 
 	if snapshot.HadLanguageKey && snapshot.PreviousValue != nil {
 		section := "LANGUAGE"
@@ -144,9 +147,6 @@ func restoreLanguage(path string, snapshot languageSnapshot) (bool, error) {
 	}
 
 	// There was no language to begin with: remove our line, and our section if it is now empty.
-	if found.line < 0 {
-		return false, nil
-	}
 	ini.lines = slices.Delete(ini.lines, found.line, found.line+1)
 	if snapshot.CreatedLanguageSection && found.sectionLine >= 0 {
 		next := found.sectionLine + 1

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,28 +21,31 @@ var (
 
 const checkingStatus = "正在檢查遊戲狀態"
 
-type operation func(gameDir string, opts patcher.Options) error
-
 type menuItem struct {
-	label  string
-	run    operation // nil for refresh and quit
-	launch bool
-	quit   bool
+	label      string
+	run        operation // nil for refresh and quit
+	standalone bool      // only for the standalone version
+	quit       bool
 }
 
-var menu = []menuItem{
-	{label: "套用繁中並啟動遊戲", run: patcher.Apply, launch: true},
-	{label: "只套用繁中", run: patcher.Apply},
-	{label: "還原原本語言並啟動遊戲", run: patcher.Restore, launch: true},
-	{label: "只還原原本語言", run: patcher.Restore},
+var allItems = []menuItem{
+	{label: "套用繁中", run: (*patcher.Game).Apply},
+	{label: "以繁中開啟官網版", run: (*patcher.Game).Play, standalone: true},
+	{label: "還原原本語言", run: (*patcher.Game).Restore},
 	{label: "重新檢查狀態"},
 	{label: "離開", quit: true},
 }
 
+type gameStatus struct {
+	game   *patcher.Game
+	status *patcher.Status
+	err    error
+}
+
 type (
 	statusMsg struct {
-		status *patcher.Status
-		err    error
+		games []gameStatus
+		err   error // no game was found
 	}
 	logMsg  string
 	doneMsg struct{ err error }
@@ -50,7 +54,7 @@ type (
 
 type model struct {
 	gameDir   string
-	status    *patcher.Status
+	games     []gameStatus
 	statusErr error
 	cursor    int
 	busy      string // what is running, or "" when idle
@@ -75,19 +79,47 @@ func newModel(gameDir string) model {
 func (m model) Init() tea.Cmd { return tea.Batch(m.checkStatus, tick()) }
 
 func (m model) checkStatus() tea.Msg {
-	status, err := patcher.CheckStatus(m.gameDir, false)
-	return statusMsg{status, err}
+	games, err := selectGames(m.gameDir)
+	if err != nil {
+		return statusMsg{err: err}
+	}
+	var msg statusMsg
+	for _, game := range games {
+		status, err := game.Status(false)
+		msg.games = append(msg.games, gameStatus{game, status, err})
+	}
+	return msg
+}
+
+func (m model) installed() []*patcher.Game {
+	var games []*patcher.Game
+	for _, g := range m.games {
+		games = append(games, g.game)
+	}
+	return games
+}
+
+// menu leaves out what does not apply to the installed versions.
+func (m model) menu() []menuItem {
+	hasStandalone := slices.ContainsFunc(m.games, func(g gameStatus) bool { return g.game.Standalone })
+	return slices.DeleteFunc(slices.Clone(allItems), func(item menuItem) bool {
+		if item.standalone {
+			return !hasStandalone
+		}
+		return item.run != nil && len(m.games) == 0
+	})
 }
 
 func (m model) nextEvent() tea.Msg { return <-m.events }
 
 func (m model) start(item menuItem) tea.Cmd {
+	games := m.installed()
+	if item.standalone {
+		games = standaloneOnly(games)
+	}
 	return func() tea.Msg {
-		err := item.run(m.gameDir, patcher.Options{Log: func(line string) { m.events <- logMsg(line) }})
-		if err == nil && item.launch {
-			err = patcher.LaunchGame()
-		}
-		m.events <- doneMsg{err}
+		log := func(line string) { m.events <- logMsg(line) }
+		m.events <- doneMsg{runOnAll(games, item.run, log)}
 		return nil
 	}
 }
@@ -106,14 +138,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tick()
 		}
 	case statusMsg:
-		m.status, m.statusErr, m.busy = msg.status, msg.err, ""
+		firstCheck := m.games == nil && m.statusErr == nil
+		selected := m.menu()[m.cursor].label
+		m.games, m.statusErr, m.busy = msg.games, msg.err, ""
+		// Items may come and go; stay on the selected one so that enter does not start something else.
+		m.cursor = max(0, slices.IndexFunc(m.menu(), func(item menuItem) bool { return item.label == selected && !firstCheck }))
 	case logMsg:
 		m.log = append(m.log, string(msg))
 		return m, m.nextEvent
 	case doneMsg:
 		m.result = goodStyle.Render("✓ 完成")
 		if msg.err != nil {
-			m.result = badStyle.Render("✗ " + msg.err.Error())
+			m.result = badStyle.Render("✗ " + strings.ReplaceAll(msg.err.Error(), "\n", "\n✗ "))
 		}
 		m.busy = checkingStatus
 		return m, m.checkStatus // the running tick continues
@@ -126,6 +162,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) handleKey(key string) (tea.Model, tea.Cmd) {
+	menu := m.menu()
 	switch key {
 	case "ctrl+c", "q", "esc":
 		return m.quit()
@@ -174,7 +211,7 @@ func (m model) topView() string {
 	var b strings.Builder
 	b.WriteString(titleStyle.Render("PoE 2 繁中補丁助手") + " " + dimStyle.Render(version) + "\n\n")
 	b.WriteString(m.statusView() + "\n")
-	for i, item := range menu {
+	for i, item := range m.menu() {
 		switch {
 		case m.busy != "":
 			b.WriteString(dimStyle.Render("  "+item.label) + "\n")
@@ -201,26 +238,35 @@ func (m model) bottomView() string {
 
 func (m model) statusView() string {
 	if m.statusErr != nil {
-		return badStyle.Render("無法讀取遊戲狀態："+m.statusErr.Error()) + "\n"
+		return badStyle.Render(m.statusErr.Error()) + "\n"
 	}
-	if m.status == nil {
-		return dimStyle.Render("遊戲目錄  "+m.gameDir) + "\n"
+	var b strings.Builder
+	for _, g := range m.games {
+		name := lipgloss.NewStyle().Width(8).Render(g.game.Name()) // as wide as "Steam 版"
+		if g.err != nil {
+			fmt.Fprintf(&b, "%s  %s\n", name, badStyle.Render("✗ "+g.err.Error()))
+			continue
+		}
+		s := g.status
+		label := stateLabel(s)
+		switch {
+		case s.Active():
+			label = goodStyle.Render("● " + label)
+		case s.State == patcher.Unpatched:
+			label = "○ " + label
+		default:
+			label = badStyle.Render("● " + label)
+		}
+		fmt.Fprintf(&b, "%s  %s\n", name, label)
+		indent := strings.Repeat(" ", lipgloss.Width(name))
+		details := "版本 " + s.AppVersion + " · 語言 " + languageLabel(s.ConfigLanguage)
+		if s.Running {
+			details += " · 執行中" // not a warning: the player may just have opened it from here
+		}
+		fmt.Fprintf(&b, "%s  %s\n", indent, dimStyle.Render(details))
+		if s.SteamBusy != nil {
+			fmt.Fprintf(&b, "%s  %s\n", indent, badStyle.Render("✗ "+s.SteamBusy.Error()))
+		}
 	}
-	s := m.status
-	label := stateLabel(s)
-	var state string
-	switch {
-	case s.Active():
-		state = goodStyle.Render("● " + label)
-	case s.State == patcher.Unpatched:
-		state = "○ " + label
-	default:
-		state = badStyle.Render("● " + label)
-	}
-	ready := goodStyle.Render("✓ 可以操作")
-	if s.GameBusy != nil {
-		ready = badStyle.Render("✗ " + s.GameBusy.Error())
-	}
-	return fmt.Sprintf("補丁狀態  %s\n遊戲版本  %s\n遊戲語言  %s\n目前環境  %s\n遊戲目錄  %s\n",
-		state, s.AppVersion, languageLabel(s.ConfigLanguage), ready, dimStyle.Render(s.GameDir))
+	return b.String()
 }

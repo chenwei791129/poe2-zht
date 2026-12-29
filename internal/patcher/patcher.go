@@ -11,23 +11,24 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
-// The file and directory names below locate patches that are already installed, so changing them would
+// These names, and the backup paths in OpenGame, locate patches that are already installed, so changing them would
 // leave those without a way to restore.
 const (
 	targetLocale   = "Japanese"
 	TargetLanguage = "ja-JP" // the game language that shows the patched slot
 	overlayDirName = "_poe2_zh_hant"
 	overlayBundle  = overlayDirName + "/patch"
-	backupDirName  = ".poe2-steam-zh-backup"
-	lockFileName   = ".poe2-steam-zh.lock"
 	indexFileName  = "_.index.bin"
+	bundleSuffix   = ".bundle.bin"
+
+	statePending   = "pending"
+	stateCommitted = "committed"
 )
 
 // State is the patch state of a game directory.
@@ -37,21 +38,22 @@ const (
 	Unpatched      State = "unpatched"
 	Patched        State = "patched"
 	MissingOverlay State = "patched-missing-overlay"
-	SteamUpdated   State = "steam-updated"
+	Reverted       State = "reverted" // the original index is back, but our language setting may remain
+	Updated        State = "updated"
 	UnknownPatched State = "unknown-patched"
 	CorruptIndex   State = "corrupt-index"
 )
 
 // Status describes a game directory. Plan is only set by a dry run.
 type Status struct {
-	GameDir        string
 	State          State
 	AppVersion     string
 	Manifest       *SteamManifest
 	IndexSHA256    string
 	IndexSize      int
 	ConfigLanguage string // "" if unset
-	GameBusy       error  // why patching is not possible right now, or nil
+	Running        bool   // the game or its launcher is open
+	SteamBusy      error  // set while Steam updates the game
 	Plan           *Plan
 }
 
@@ -127,50 +129,14 @@ type backupState struct {
 	OverlayBundleName    *string          `json:"overlayBundleName"`
 	OverlaySHA256        *string          `json:"overlaySha256"`
 	OverlayFileSize      int              `json:"overlayFileSize"`
+	Pack                 *packBackup      `json:"pack,omitempty"`
 	Stats                backupStats      `json:"stats"`
 	ConfigLanguageBefore languageSnapshot `json:"configLanguageBefore"`
-}
-
-type gamePaths struct {
-	gameDir, bundles, index, staged, overlayDir, overlay, backupDir, backupIndex, state, lock, config string
-}
-
-func resolvePaths(gameDir string) (gamePaths, error) {
-	dir, err := filepath.Abs(gameDir)
-	if err == nil {
-		dir, err = filepath.EvalSymlinks(dir)
-	}
-	if err != nil {
-		return gamePaths{}, fmt.Errorf("找不到遊戲目錄：%w", err)
-	}
-	bundles, backup := filepath.Join(dir, "Bundles2"), filepath.Join(dir, backupDirName)
-	p := gamePaths{
-		gameDir:     dir,
-		bundles:     bundles,
-		index:       filepath.Join(bundles, indexFileName),
-		staged:      filepath.Join(bundles, ".poe2-zh-index.tmp"),
-		overlayDir:  filepath.Join(bundles, overlayDirName),
-		overlay:     filepath.Join(bundles, overlayBundle+".bundle.bin"),
-		backupDir:   backup,
-		backupIndex: filepath.Join(backup, indexFileName+".orig"),
-		state:       filepath.Join(backup, "state.json"),
-		lock:        filepath.Join(dir, lockFileName),
-		config:      filepath.Join(dir, "Preferences", "poe2_production_Config.ini"),
-	}
-	if _, err := os.Stat(p.index); err != nil {
-		return p, fmt.Errorf("找不到 Steam Bundles2 索引檔：%w", err)
-	}
-	return p, nil
 }
 
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
-}
-
-func sha256File(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	return sha256Hex(b), err
 }
 
 func readState(path string) (*backupState, error) {
@@ -199,48 +165,28 @@ func (s *backupState) save(path string) error {
 	return writeFileAtomic(path, append(raw, '\n'))
 }
 
-func (s *backupState) overlayValid(p gamePaths) bool {
+// overlayValid reports whether the overlay the patched index refers to is intact.
+func (s *backupState) overlayValid(from store) bool {
 	if s.OverlayBundleName == nil {
 		return true
 	}
-	sum, err := sha256File(p.overlay)
-	return err == nil && s.OverlaySHA256 != nil && sum == *s.OverlaySHA256
+	overlay, err := from.readBundle(*s.OverlayBundleName)
+	return err == nil && s.OverlaySHA256 != nil && sha256Hex(overlay) == *s.OverlaySHA256
 }
 
-// fileRevision identifies one exact version of a file on disk.
-type fileRevision struct {
-	dev          int32
-	ino          uint64
-	size         int64
-	mtime, ctime syscall.Timespec
-}
-
-func readRevision(path string) (fileRevision, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fileRevision{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return fileRevision{}, fmt.Errorf("目標不是一般檔案：%s", path)
-	}
-	st := info.Sys().(*syscall.Stat_t)
-	return fileRevision{st.Dev, st.Ino, st.Size, st.Mtimespec, st.Ctimespec}, nil
-}
-
-func withLockedGame(gameDir string, fn func(gamePaths) error) error {
-	p, err := resolvePaths(gameDir)
-	if err != nil {
-		return err
-	}
-	file, err := os.OpenFile(p.lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+// withLock opens the game's resources and keeps other instances of this program away from them.
+func (g *Game) withLock(fn func(store) error) error {
+	file, err := os.OpenFile(g.lock, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, fs.ErrExist) {
-		return lockedError(p.lock)
+		return lockedError(g.lock)
 	}
 	if err != nil {
 		return err
 	}
-	defer os.Remove(p.lock)
-	defer os.Remove(p.staged) // left by a failed commit, or by an earlier interrupted run
+	defer os.Remove(g.lock)
+	if g.staged != "" {
+		defer os.Remove(g.staged) // left by a failed commit, or by an earlier interrupted run
+	}
 	_, err = fmt.Fprintf(file, "{\"pid\":%d,\"createdAt\":%q}\n", os.Getpid(), timestamp())
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
@@ -248,7 +194,12 @@ func withLockedGame(gameDir string, fn func(gamePaths) error) error {
 	if err != nil {
 		return err
 	}
-	return fn(p)
+	resources, err := g.openStore()
+	if err != nil {
+		return err
+	}
+	defer resources.close()
+	return fn(resources)
 }
 
 func lockedError(path string) error {
@@ -267,76 +218,49 @@ func lockedError(path string) error {
 
 func timestamp() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000Z") }
 
-func (o Options) checkIdle(p gamePaths) error {
-	if !o.skipRuntimeChecks {
-		if err := checkGameClosed(p.gameDir); err != nil {
+func (g *Game) checkIdle(opts Options) error {
+	if !opts.skipRuntimeChecks {
+		if err := g.checkClosed(); err != nil {
 			return err
 		}
 	}
-	return checkSteamIdle(p.gameDir)
+	return g.checkSteamIdle()
 }
 
-// commitIndex atomically replaces the live index with the staged one, unless the game or Steam touched it meanwhile.
-func (o Options) commitIndex(p gamePaths, expected fileRevision, hook func() error) error {
-	if err := runHook(hook); err != nil {
-		return err
-	}
-	if err := o.checkIdle(p); err != nil {
-		return err
-	}
-	current, err := readRevision(p.index)
-	if err != nil {
-		return err
-	}
-	if current != expected {
-		return fmt.Errorf("處理期間檔案發生變動（可能 Steam 正在更新）：%s", p.index)
-	}
-	return os.Rename(p.staged, p.index)
-}
-
-func verifySHA256(path, want, message string) error {
-	got, err := sha256File(path)
-	if err != nil {
-		return err
-	}
-	if got != want {
-		return errors.New(message)
-	}
-	return nil
-}
-
-// CheckStatus inspects a game directory without changing it. A dry run also computes the full patch plan.
-func CheckStatus(gameDir string, dryRun bool) (*Status, error) {
-	p, err := resolvePaths(gameDir)
+// Status inspects the game without changing it. A dry run also computes the full patch plan.
+func (g *Game) Status(dryRun bool) (*Status, error) {
+	version, err := g.appVersion()
 	if err != nil {
 		return nil, err
 	}
-	version, err := readAppVersion(p.gameDir)
-	if err != nil {
-		return nil, err
-	}
-	status, err := inspect(p, dryRun)
+	status, err := g.inspect(dryRun)
 	if err != nil {
 		return nil, err
 	}
 	status.AppVersion = version
-	status.GameBusy = Options{}.checkIdle(p)
+	status.Running = g.checkClosed() != nil
+	status.SteamBusy = g.checkSteamIdle()
 	return status, nil
 }
 
-func inspect(p gamePaths, dryRun bool) (*Status, error) {
-	raw, err := os.ReadFile(p.index)
+func (g *Game) inspect(dryRun bool) (*Status, error) {
+	resources, err := g.openStore()
 	if err != nil {
 		return nil, err
 	}
-	status := &Status{GameDir: p.gameDir, State: Unpatched, IndexSHA256: sha256Hex(raw), IndexSize: len(raw)}
-	if status.Manifest, err = readSteamManifest(p.gameDir); err != nil {
+	defer resources.close()
+	raw, err := resources.readIndex()
+	if err != nil {
 		return nil, err
 	}
-	if status.ConfigLanguage, err = readConfigLanguage(p.config); err != nil {
+	status := &Status{State: Unpatched, IndexSHA256: sha256Hex(raw), IndexSize: len(raw)}
+	if status.Manifest, err = g.steamManifest(); err != nil {
 		return nil, err
 	}
-	state, err := readState(p.state)
+	if status.ConfigLanguage, err = readConfigLanguage(g.config); err != nil {
+		return nil, err
+	}
+	state, err := readState(g.state)
 	if err != nil {
 		return nil, err
 	}
@@ -344,11 +268,13 @@ func inspect(p gamePaths, dryRun bool) (*Status, error) {
 		switch {
 		case status.IndexSHA256 == state.PatchedIndexSHA256:
 			status.State = Patched
-			if !state.overlayValid(p) {
+			if !state.overlayValid(resources) {
 				status.State = MissingOverlay
 			}
 		case status.IndexSHA256 != state.OriginalIndexSHA256:
-			status.State = SteamUpdated
+			status.State = Updated
+		case state.CommitState == stateCommitted:
+			status.State = Reverted
 		}
 	}
 
@@ -368,87 +294,93 @@ func inspect(p gamePaths, dryRun bool) (*Status, error) {
 		status.State = UnknownPatched
 	}
 	if dryRun {
-		status.Plan, err = planPatch(p.bundles, index)
+		status.Plan, err = planPatch(resources.readBundle, index)
 	}
 	return status, err
 }
 
 // Apply patches the game. It does nothing if the patch is already in place.
-func Apply(gameDir string, opts Options) error {
-	return withLockedGame(gameDir, opts.apply)
+func (g *Game) Apply(opts Options) error {
+	if err := g.lockAndApply(opts); err != nil {
+		return err
+	}
+	if g.Standalone {
+		opts.logf("請用本工具的「以繁中開啟官網版」或 poe2-zht play 開啟遊戲（有指定 --game-dir 時要一併加上）；照平常的方式開啟，啟動器會換回原版資源。")
+	}
+	return nil
 }
 
-func (o Options) apply(p gamePaths) error {
-	if err := o.checkIdle(p); err != nil {
+func (g *Game) lockAndApply(opts Options) error {
+	return g.withLock(func(resources store) error { return g.apply(resources, opts) })
+}
+
+func (g *Game) apply(resources store, opts Options) error {
+	if err := g.checkIdle(opts); err != nil {
 		return err
 	}
 	version := "test"
-	if !o.skipRuntimeChecks {
+	if !opts.skipRuntimeChecks {
 		var err error
-		if version, err = readAppVersion(p.gameDir); err != nil {
+		if version, err = g.appVersion(); err != nil {
 			return err
 		}
 	}
-	manifest, err := readSteamManifest(p.gameDir)
+	manifest, err := g.steamManifest()
 	if err != nil {
 		return err
 	}
-	revision, err := readRevision(p.index)
-	if err != nil {
-		return err
-	}
-	original, err := os.ReadFile(p.index)
+	original, err := resources.readIndex()
 	if err != nil {
 		return err
 	}
 	originalSHA := sha256Hex(original)
-	previous, err := readState(p.state)
+	previous, err := readState(g.state)
 	if err != nil {
 		return err
 	}
-	if previous != nil && originalSHA == previous.PatchedIndexSHA256 {
-		return o.finishExisting(p, previous, version)
+	if previous != nil {
+		if originalSHA == previous.PatchedIndexSHA256 {
+			return g.finishExisting(resources, previous, version, opts)
+		}
 	}
 
-	o.logf("正在解析 Steam Bundles2 索引（版本 %s）...", version)
+	opts.logf("正在解析資源索引（版本 %s）...", version)
 	index, err := parseIndexFile(original)
 	if err != nil {
 		return err
 	}
 	if index.hasBundle(overlayBundle) {
-		return errors.New("目前的 _.index.bin 已含補丁疊加紀錄，但找不到相符的備份狀態。請先在 Steam 驗證遊戲檔案完整性後再執行。")
-	}
-	plan, err := planPatch(p.bundles, index)
-	if err != nil {
-		return err
-	}
-	o.logf("已配對 %d 張繁中文字表、%d 個圖片資源、%d 份繁中 UI 字體設定，以及 %d/%d 個 .csd 說明檔（%d 段官方繁中）。",
-		plan.Tables, plan.Images, plan.UISettings, plan.DescriptionChanges, plan.Descriptions, plan.LocalizedSegments)
-	if len(plan.Skipped) > 0 {
-		o.logf("已略過結構不相容的文字表 (%d)：%s", len(plan.Skipped), strings.Join(plan.Skipped, ", "))
-	}
-
-	snapshot, newConfig, err := planLanguageChange(p.config, TargetLanguage)
-	if err != nil {
-		return err
+		return errors.New("目前的索引已含補丁疊加紀錄，但找不到相符的備份狀態。" + g.repairHint())
 	}
 	if previous != nil {
-		// Re-applying after a Steam update: keep the language from before the first patch.
+		if err := g.cleanup(resources, previous, opts); err != nil {
+			return err
+		}
+	}
+	plan, err := planPatch(resources.readBundle, index)
+	if err != nil {
+		return err
+	}
+	opts.logf("已配對 %d 張繁中文字表、%d 個圖片資源、%d 份繁中 UI 字體設定，以及 %d/%d 個 .csd 說明檔（%d 段官方繁中）。",
+		plan.Tables, plan.Images, plan.UISettings, plan.DescriptionChanges, plan.Descriptions, plan.LocalizedSegments)
+	if len(plan.Skipped) > 0 {
+		opts.logf("已略過結構不相容的文字表 (%d)：%s", len(plan.Skipped), strings.Join(plan.Skipped, ", "))
+	}
+
+	snapshot, newConfig, err := planLanguageChange(g.config, TargetLanguage)
+	if err != nil {
+		return err
+	}
+	if previous != nil && snapshot.PreviousValue != nil && *snapshot.PreviousValue == TargetLanguage {
+		// Re-applying after a game update: keep the language from before the first patch, unless the
+		// player has chosen another one since.
 		snapshot = previous.ConfigLanguageBefore
 	}
 
-	// 1. Save a verified backup of the original index before touching anything.
-	if err := writeFileAtomic(p.backupIndex, original); err != nil {
-		return err
-	}
-	if err := verifySHA256(p.backupIndex, originalSHA, "原版 _.index.bin 備份校驗失敗"); err != nil {
-		return err
-	}
-
-	// 2. Write the overlay bundle holding every rewritten .csd file.
+	// 1. Build the overlay holding every rewritten .csd file, and the index that refers to it.
 	state := &backupState{
 		Format:               1,
-		CommitState:          "pending",
+		CommitState:          statePending,
 		CreatedAt:            timestamp(),
 		AppVersion:           version,
 		TargetLocaleSlot:     targetLocale,
@@ -461,106 +393,129 @@ func (o Options) apply(p gamePaths) error {
 	if manifest != nil && manifest.BuildID != "" {
 		state.SteamBuildID = &manifest.BuildID
 	}
+	var overlay []byte
 	if len(plan.overlay) > 0 {
-		encoded, err := encodeRawBundle(plan.overlayPayload(index), index.format)
-		if err != nil {
+		if overlay, err = encodeRawBundle(plan.overlayPayload(index), index.format); err != nil {
 			return err
 		}
-		if err := writeFileAtomic(p.overlay, encoded); err != nil {
-			return err
-		}
-		name, sum := overlayBundle, sha256Hex(encoded)
-		state.OverlayBundleName, state.OverlaySHA256, state.OverlayFileSize = &name, &sum, len(encoded)
+		name, sum := overlayBundle, sha256Hex(overlay)
+		state.OverlayBundleName, state.OverlaySHA256, state.OverlayFileSize = &name, &sum, len(overlay)
 	}
-
-	// 3. Stage the new index and verify it, with the overlay, as read back from disk.
-	encoded, err := encodeRawBundle(index.serialize(), index.format)
+	patched, err := encodeRawBundle(index.serialize(), index.format)
 	if err != nil {
 		return err
 	}
-	if err := writeFileAtomic(p.staged, encoded); err != nil {
-		return err
-	}
-	o.logf("正在讀回驗證新版 _.index.bin 與疊加封包...")
-	if err := verifyStaged(p, encoded, plan); err != nil {
-		return err
-	}
-	state.PatchedIndexSHA256, state.PatchedIndexSize = sha256Hex(encoded), len(encoded)
+	state.PatchedIndexSHA256, state.PatchedIndexSize = sha256Hex(patched), len(patched)
 
-	// 4. Persist the recovery state before swapping the index, so an interrupted run can be restored.
-	if err := state.save(p.state); err != nil {
-		return err
-	}
-	if err := o.commitIndex(p, revision, o.hooks.beforeIndexCommit); err != nil {
+	// 2. Write both without affecting the game, verify them as read back from disk, then make them live.
+	// The recovery state is saved on the way, so an interrupted run can be restored.
+	if err := g.install(resources, patched, overlay, state, plan, opts); err != nil {
+		if live, readErr := resources.readIndex(); readErr != nil || sha256Hex(live) == state.PatchedIndexSHA256 {
+			return errors.Join(err, readErr) // possibly live already: keep what restoring needs
+		}
+		cleanupErr := g.cleanup(resources, state, opts)
+		if cleanupErr != nil {
+			return errors.Join(err, cleanupErr) // the saved state lets the next run clean up
+		}
 		if previous != nil {
-			err = errors.Join(err, previous.save(p.state))
+			err = errors.Join(err, previous.save(g.state))
 		}
 		return err
 	}
-	if err := verifySHA256(p.index, state.PatchedIndexSHA256, "寫入 _.index.bin 後校驗不符"); err != nil {
+	live, err := resources.readIndex()
+	if err != nil {
 		return err
 	}
-	if len(plan.overlay) == 0 {
-		if err := os.RemoveAll(p.overlayDir); err != nil {
-			return err
-		}
+	if sha256Hex(live) != state.PatchedIndexSHA256 {
+		return errors.New("寫入索引後校驗不符")
 	}
 
-	// 5. Switch the game language and finalize the state.
-	if err := runHook(o.hooks.afterIndexCommit); err != nil {
+	// 3. Switch the game language and finalize the state.
+	if err := runHook(opts.hooks.afterIndexCommit); err != nil {
 		return err
 	}
-	if err := writeFileAtomic(p.config, newConfig); err != nil {
+	if err := writeFileAtomic(g.config, newConfig); err != nil {
 		return err
 	}
-	if err := runHook(o.hooks.beforeStateFinalize); err != nil {
+	if err := runHook(opts.hooks.beforeStateFinalize); err != nil {
 		return err
 	}
-	state.CommitState = "committed"
-	if err := state.save(p.state); err != nil {
+	state.CommitState = stateCommitted
+	if err := state.save(g.state); err != nil {
 		return err
 	}
-	o.logf("繁中補丁套用完成！原版索引已備份至 %s", p.backupIndex)
-	o.logf("語言設定已切換為 %s，從 Steam 啟動即可顯示繁體中文。", TargetLanguage)
+	opts.logf("繁中補丁套用完成！")
 	return nil
 }
 
-// finishExisting handles an index that already is our patched one, including a run interrupted after the swap.
-func (o Options) finishExisting(p gamePaths, state *backupState, version string) error {
-	if !state.overlayValid(p) {
-		return errors.New("偵測到已套用補丁的索引但缺少對應疊加封包，請先執行 restore 還原後再重新套用。")
+// cleanup must not run while the launcher may be changing the same files.
+func (g *Game) cleanup(resources store, state *backupState, opts Options) error {
+	if err := g.checkIdle(opts); err != nil {
+		return err
 	}
-	language, err := readConfigLanguage(p.config)
+	return resources.cleanup(state)
+}
+
+func (g *Game) install(resources store, index, overlay []byte, state *backupState, plan *Plan, opts Options) error {
+	if err := g.checkIdle(opts); err != nil { // planning took a while
+		return err
+	}
+	staged, err := resources.stage(index, overlay, state, func() error { return state.save(g.state) })
+	if err != nil {
+		return err
+	}
+	opts.logf("正在讀回驗證新版索引與疊加封包...")
+	if err := verifyStaged(staged, index, plan); err != nil {
+		return err
+	}
+	return resources.commit(state, func() error {
+		if err := runHook(opts.hooks.beforeIndexCommit); err != nil {
+			return err
+		}
+		return g.checkIdle(opts)
+	})
+}
+
+// finishExisting handles an index that already is our patched one, including a run interrupted after the commit.
+func (g *Game) finishExisting(resources store, state *backupState, version string, opts Options) error {
+	if !state.overlayValid(resources) {
+		return errors.New("偵測到已套用補丁的索引但缺少對應疊加封包，請先還原再重新套用。")
+	}
+	language, err := readConfigLanguage(g.config)
 	if err != nil {
 		return err
 	}
 	if language != TargetLanguage {
-		_, content, err := planLanguageChange(p.config, TargetLanguage)
+		snapshot, content, err := planLanguageChange(g.config, TargetLanguage)
 		if err != nil {
 			return err
 		}
-		if err := writeFileAtomic(p.config, content); err != nil {
+		state.ConfigLanguageBefore = snapshot
+		if err := state.save(g.state); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(g.config, content); err != nil {
 			return err
 		}
 	}
-	if state.CommitState != "committed" {
-		state.CommitState = "committed"
-		if err := state.save(p.state); err != nil {
+	if state.CommitState != stateCommitted {
+		state.CommitState = stateCommitted
+		if err := state.save(g.state); err != nil {
 			return err
 		}
-		o.logf("已補完先前中斷的套用狀態（PoE 2 %s）。", version)
+		opts.logf("已補完先前中斷的套用狀態（版本 %s）。", version)
 		return nil
 	}
-	o.logf("目前 Steam 版 PoE 2 (%s) 已套用繁中補丁，無需重複修改。", version)
+	opts.logf("已套用繁中補丁（版本 %s），無需重複修改。", version)
 	return nil
 }
 
-func verifyStaged(p gamePaths, want []byte, plan *Plan) error {
-	raw, err := os.ReadFile(p.staged)
+func verifyStaged(staged store, want []byte, plan *Plan) error {
+	raw, err := staged.readIndex()
 	if err != nil {
 		return err
 	}
-	failed := errors.New("新版 _.index.bin 讀回驗證未通過，已中止套用（原版索引未更動）。")
+	failed := errors.New("新版索引讀回驗證未通過，已中止套用（原版索引未更動）。")
 	if !bytes.Equal(raw, want) {
 		return failed
 	}
@@ -568,7 +523,7 @@ func verifyStaged(p gamePaths, want []byte, plan *Plan) error {
 	if err != nil {
 		return err
 	}
-	got, err := planPatch(p.bundles, index)
+	got, err := planPatch(staged.readBundle, index)
 	if err != nil {
 		return err
 	}
@@ -581,82 +536,79 @@ func verifyStaged(p gamePaths, want []byte, plan *Plan) error {
 }
 
 // Restore puts back the original index and language setting, and removes everything Apply created.
-func Restore(gameDir string, opts Options) error {
-	return withLockedGame(gameDir, opts.restore)
+func (g *Game) Restore(opts Options) error {
+	return g.withLock(func(resources store) error { return g.restore(resources, opts) })
 }
 
-func (o Options) restore(p gamePaths) error {
-	if err := o.checkIdle(p); err != nil {
+func (g *Game) restore(resources store, opts Options) error {
+	if err := g.checkIdle(opts); err != nil {
 		return err
 	}
-	state, err := readState(p.state)
+	state, err := readState(g.state)
 	if err != nil {
 		return err
 	}
-	if state == nil {
-		return fmt.Errorf("找不到補丁備份紀錄（%s）。若需要重置，請使用 Steam「驗證遊戲檔案完整性」。", p.state)
-	}
-	revision, err := readRevision(p.index)
+	current, err := resources.readIndex()
 	if err != nil {
 		return err
 	}
-	current, err := os.ReadFile(p.index)
-	if err != nil {
-		return err
-	}
+	currentSHA := sha256Hex(current)
 
-	switch sha256Hex(current) {
-	case state.PatchedIndexSHA256:
-		if err := o.restoreIndex(p, state, revision); err != nil {
+	switch {
+	case state != nil && currentSHA == state.PatchedIndexSHA256:
+		// If this is interrupted, the next run has to finish cleaning up.
+		state.CommitState = statePending
+		if err := state.save(g.state); err != nil {
 			return err
 		}
-		o.logf("已逐位元組還原原版 Bundles2/_.index.bin。")
-	case state.OriginalIndexSHA256:
-		o.logf("Bundles2/_.index.bin 已是原版內容，略過覆蓋。")
+		err := resources.revert(state, func() error {
+			if err := runHook(opts.hooks.beforeRestoreCommit); err != nil {
+				return err
+			}
+			return g.checkIdle(opts)
+		})
+		if err != nil {
+			return err
+		}
+		restored, err := resources.readIndex()
+		if err != nil {
+			return err
+		}
+		if sha256Hex(restored) != state.OriginalIndexSHA256 {
+			return errors.New("還原索引後校驗不符")
+		}
+		opts.logf("已還原原版資源索引。")
+	case state != nil && currentSHA == state.OriginalIndexSHA256:
+		opts.logf("資源索引已是原版內容，略過覆蓋。")
 	default:
 		index, err := parseIndexFile(current)
 		if err != nil {
-			return fmt.Errorf("目前的 _.index.bin 無法解析且與備份紀錄不符，為避免破壞遊戲檔案，已保留疊加封包與備份。請使用 Steam「驗證遊戲檔案完整性」。（%w）", err)
+			return fmt.Errorf("目前的資源索引無法解析，為避免破壞遊戲檔案，已停止還原。%s（%w）", g.repairHint(), err)
 		}
 		if index.hasBundle(overlayBundle) {
-			return errors.New("目前的 _.index.bin 雜湊與備份紀錄不符，但仍引用補丁疊加封包，無法安全自動清理。已保留現有檔案與備份，請使用 Steam「驗證遊戲檔案完整性」。")
+			return errors.New("目前的資源索引仍引用補丁疊加封包，但與備份紀錄不符，無法安全自動清理。" + g.repairHint())
 		}
-		o.logf("偵測到 Steam 已更新或重驗過 Bundles2/_.index.bin，保留新版索引不予回退，僅清理殘留疊加封包與語言設定。")
+		if state == nil {
+			opts.logf("沒有套用過補丁，無需還原。")
+			// A run interrupted before saving its state may have left files that nothing refers to.
+			return errors.Join(g.cleanup(resources, &backupState{}, opts), os.RemoveAll(g.backupDir))
+		}
+		opts.logf("遊戲已更新或修復過資源索引，保留新版，只清理補丁殘留與語言設定。")
 	}
 
-	if err := os.RemoveAll(p.overlayDir); err != nil {
+	if err := g.cleanup(resources, state, opts); err != nil {
 		return err
 	}
-	restored, err := restoreLanguage(p.config, state.ConfigLanguageBefore)
+	restored, err := restoreLanguage(g.config, state.ConfigLanguageBefore)
 	if err != nil {
 		return err
 	}
 	if restored {
-		o.logf("已還原 Preferences/poe2_production_Config.ini 語言設定。")
+		opts.logf("已還原語言設定。")
 	}
-	if err := os.RemoveAll(p.backupDir); err != nil {
+	if err := os.RemoveAll(g.backupDir); err != nil {
 		return err
 	}
-	o.logf("已清理疊加封包與備份目錄，遊戲目錄已還原。")
+	opts.logf("還原完成。")
 	return nil
-}
-
-func (o Options) restoreIndex(p gamePaths, state *backupState, revision fileRevision) error {
-	backup, err := os.ReadFile(p.backupIndex)
-	if err != nil {
-		return fmt.Errorf("找不到原版索引備份檔：%w", err)
-	}
-	if sha256Hex(backup) != state.OriginalIndexSHA256 {
-		return errors.New("原版索引備份檔校驗不符，已停止還原以避免覆蓋損毀資料。")
-	}
-	if err := writeFileAtomic(p.staged, backup); err != nil {
-		return err
-	}
-	if err := verifySHA256(p.staged, state.OriginalIndexSHA256, "還原暫存檔校驗不符"); err != nil {
-		return err
-	}
-	if err := o.commitIndex(p, revision, o.hooks.beforeRestoreCommit); err != nil {
-		return err
-	}
-	return verifySHA256(p.index, state.OriginalIndexSHA256, "還原 _.index.bin 後校驗不符")
 }
